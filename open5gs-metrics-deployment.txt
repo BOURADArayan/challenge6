@@ -1,0 +1,38 @@
+========================================
+OPEN5GS METRICS DEPLOYMENT
+Date: Wed Nov  5 12:34:51 UTC 2025
+========================================
+
+Monitored components:
+
+5G Core (11):
+  - open5gs-amf
+  - open5gs-smf
+  - open5gs-upf
+  - open5gs-nrf
+  - open5gs-ausf
+  - open5gs-udm
+  - open5gs-udr
+  - open5gs-pcf
+  - open5gs-nssf
+  - open5gs-bsf
+  - open5gs-scp
+
+UERANSIM (2):
+  - ueransim-gnb
+  - ueransim-ue
+
+Metrics services created: 13
+ServiceMonitors created: 13
+Targets UP: 11 / 11
+Pods with Istio: 12 / 13
+
+Configuration:
+- NetworkPolicy: allow-prometheus
+- Namespace label: name=monitoring
+- ScrapeTimeout: 30s
+- Istio injection: automatic
+
+Prometheus URL: https://prometheus-monitoring.apps-crc.testing
+
+========================================
