@@ -22,10 +22,6 @@
   "links": [],
   "panels": [
     {
-      "datasource": {
-        "type": "loki",
-        "uid": "ef37shvs3kyrkb"
-      },
       "fieldConfig": {
         "defaults": {},
         "overrides": []
@@ -51,10 +47,6 @@
       "pluginVersion": "12.1.0",
       "targets": [
         {
-          "datasource": {
-            "type": "loki",
-            "uid": "ef37shvs3kyrkb"
-          },
           "direction": "backward",
           "editorMode": "code",
           "expr": "{namespace=\"open5gs\", pod=~\"open5gs-amf-deployment.*\"} ",
@@ -73,7 +65,7 @@
     "list": []
   },
   "time": {
-    "from": "now-6h",
+    "from": "now-5m",
     "to": "now"
   },
   "timepicker": {},

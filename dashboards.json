@@ -22,9 +22,6 @@
   "links": [],
   "panels": [
     {
-      "datasource": {
-        "uid": "prometheus"
-      },
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -121,8 +118,8 @@
     "list": []
   },
   "time": {
-    "from": "2025-11-05T11:08:08.866Z",
-    "to": "2025-11-05T11:22:43.726Z"
+    "from": "now-5m",
+    "to": "now"
   },
   "timepicker": {},
   "timezone": "browser",

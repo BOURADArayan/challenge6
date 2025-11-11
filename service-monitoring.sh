@@ -3,7 +3,7 @@
 #==============================================================================
 # Open5GS + UERANSIM Metrics Deployment Script
 # Creates Services and ServiceMonitors for all components
-# + Automatic Istio Injection
+# + Automatic Istio Injection with FORCED RESTART
 #==============================================================================
 
 set -e
@@ -18,7 +18,7 @@ NAMESPACE_MONITORING="monitoring"
 
 # Complete list of components
 # 5G Core Network Functions
-CORE_COMPONENTS=("amf" "smf" "upf" "nrf" "ausf" "udm" "udr" "pcf" "nssf" "bsf" "scp")
+CORE_COMPONENTS=("amf" "smf" "upf" "nrf" "ausf" "udm" "udr" "pcf" "nssf")
 
 # UERANSIM
 UERANSIM_COMPONENTS=("gnb" "ue")
@@ -238,99 +238,163 @@ echo "     • interval: 30s"
 echo "     • scrapeTimeout: 30s"
 
 #==============================================================================
-# PART 5: ISTIO INJECTION
+# PART 5: ISTIO INJECTION - COMPREHENSIVE CHECK & AUTO RESTART
 #==============================================================================
 
 echo ""
-echo -e "${GREEN}[5/6] Automatic Istio injection...${NC}"
+echo -e "${GREEN}[5/6] Comprehensive Istio injection check...${NC}"
 echo ""
 
-# Check pods without Istio
-PODS_WITHOUT_ISTIO=()
-DEPLOYMENTS_TO_ANNOTATE=()
-
-echo "Checking Istio injection in pods..."
-
-# Component to deployment mapping
-declare -A COMP_TO_DEPLOY=(
-    ["upf"]="open5gs-upf-deployment"
-    ["pcf"]="open5gs-pcf-deployment"
-    ["gnb"]="ueransim-gnb"
-    ["ue"]="ueransim-ue"
-)
-
-for comp in upf pcf gnb ue; do
-    if [ "$comp" = "gnb" ] || [ "$comp" = "ue" ]; then
-        LABEL="app=ueransim-$comp"
-    else
-        LABEL="epc-mode=$comp"
-    fi
+# Function to check Istio in a component
+check_istio() {
+    local comp=$1
+    local label=$2
     
-    POD=$(oc get pod -n $NAMESPACE_OPEN5GS -l $LABEL -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    POD=$(oc get pod -n $NAMESPACE_OPEN5GS -l $label -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
     
     if [ ! -z "$POD" ]; then
         CONTAINERS=$(oc get pod $POD -n $NAMESPACE_OPEN5GS -o jsonpath='{.spec.containers[*].name}')
         
-        if ! echo "$CONTAINERS" | grep -q "istio-proxy"; then
-            echo "  ❌ $comp ($POD): Istio MISSING"
-            PODS_WITHOUT_ISTIO+=("$comp")
-            DEPLOYMENTS_TO_ANNOTATE+=("${COMP_TO_DEPLOY[$comp]}")
-        else
+        if echo "$CONTAINERS" | grep -q "istio-proxy"; then
             echo "  ✅ $comp ($POD): Istio present"
+            return 0
+        else
+            echo "  ❌ $comp ($POD): Istio MISSING"
+            return 1
         fi
+    else
+        echo "  ⚠️  $comp: No pod found"
+        return 2
+    fi
+}
+
+# Arrays to track components needing restart
+CORE_NEED_RESTART=()
+UERANSIM_NEED_RESTART=()
+
+echo "Checking ALL 5G Core components..."
+for comp in "${CORE_COMPONENTS[@]}"; do
+    if ! check_istio "$comp" "epc-mode=$comp"; then
+        CORE_NEED_RESTART+=("$comp")
     fi
 done
 
-# If some pods don't have Istio, add annotations
-if [ ${#PODS_WITHOUT_ISTIO[@]} -gt 0 ]; then
+echo ""
+echo "Checking UERANSIM components..."
+for comp in "${UERANSIM_COMPONENTS[@]}"; do
+    if ! check_istio "$comp" "app=ueransim-$comp"; then
+        UERANSIM_NEED_RESTART+=("$comp")
+    fi
+done
+
+# Calculate total components needing restart
+TOTAL_RESTART=$((${#CORE_NEED_RESTART[@]} + ${#UERANSIM_NEED_RESTART[@]}))
+
+if [ $TOTAL_RESTART -eq 0 ]; then
     echo ""
-    echo "Adding sidecar.istio.io/inject=true annotation to ${#DEPLOYMENTS_TO_ANNOTATE[@]} deployments..."
+    echo -e "${GREEN}✅ All components already have Istio injected!${NC}"
+else
+    echo ""
+    echo -e "${YELLOW}⚠️  Found $TOTAL_RESTART components without Istio${NC}"
+    echo ""
     
-    for deploy in "${DEPLOYMENTS_TO_ANNOTATE[@]}"; do
-        if oc get deployment $deploy -n $NAMESPACE_OPEN5GS &>/dev/null; then
-            echo "  Annotating $deploy..."
-            oc patch deployment $deploy -n $NAMESPACE_OPEN5GS -p '{"spec":{"template":{"metadata":{"annotations":{"sidecar.istio.io/inject":"true"}}}}}' >/dev/null 2>&1
-            echo "    ✅ Annotated"
-        fi
+    # AUTOMATIC RESTART - 5G Core Components
+    if [ ${#CORE_NEED_RESTART[@]} -gt 0 ]; then
+        echo -e "${GREEN}Auto-restarting ${#CORE_NEED_RESTART[@]} 5G Core deployments...${NC}"
+        echo ""
+        
+        for comp in "${CORE_NEED_RESTART[@]}"; do
+            DEPLOY_NAME="open5gs-${comp}-deployment"
+            echo "  Processing $comp..."
+            
+            # Ensure Istio annotation is set
+            oc patch deployment $DEPLOY_NAME -n $NAMESPACE_OPEN5GS \
+              -p '{"spec":{"template":{"metadata":{"annotations":{"sidecar.istio.io/inject":"true"}}}}}' 2>/dev/null || true
+            
+            # Force restart
+            echo "    Restarting $DEPLOY_NAME..."
+            oc rollout restart deployment $DEPLOY_NAME -n $NAMESPACE_OPEN5GS 2>/dev/null || true
+        done
+        
+        echo ""
+        echo "Waiting for 5G Core rollout to complete..."
+        for comp in "${CORE_NEED_RESTART[@]}"; do
+            DEPLOY_NAME="open5gs-${comp}-deployment"
+            echo "  Waiting for $comp..."
+            oc rollout status deployment $DEPLOY_NAME -n $NAMESPACE_OPEN5GS --timeout=120s || true
+        done
+    fi
+    
+    # AUTOMATIC RESTART - UERANSIM Components
+    if [ ${#UERANSIM_NEED_RESTART[@]} -gt 0 ]; then
+        echo ""
+        echo -e "${GREEN}Auto-restarting ${#UERANSIM_NEED_RESTART[@]} UERANSIM deployments...${NC}"
+        echo ""
+        
+        for comp in "${UERANSIM_NEED_RESTART[@]}"; do
+            DEPLOY_NAME="ueransim-${comp}"
+            echo "  Processing $comp..."
+            
+            # Ensure Istio annotation is set
+            oc patch deployment $DEPLOY_NAME -n $NAMESPACE_OPEN5GS \
+              -p '{"spec":{"template":{"metadata":{"annotations":{"sidecar.istio.io/inject":"true"}}}}}' 2>/dev/null || true
+            
+            # Force restart
+            echo "    Restarting $DEPLOY_NAME..."
+            oc rollout restart deployment $DEPLOY_NAME -n $NAMESPACE_OPEN5GS 2>/dev/null || true
+        done
+        
+        echo ""
+        echo "Waiting for UERANSIM rollout to complete..."
+        for comp in "${UERANSIM_NEED_RESTART[@]}"; do
+            DEPLOY_NAME="ueransim-${comp}"
+            echo "  Waiting for $comp..."
+            oc rollout status deployment $DEPLOY_NAME -n $NAMESPACE_OPEN5GS --timeout=120s || true
+        done
+    fi
+    
+    # VERIFICATION AFTER RESTART
+    echo ""
+    echo -e "${GREEN}Verification after restart (waiting 20 seconds)...${NC}"
+    echo ""
+    echo "Waiting for pods to stabilize..."
+    for i in {20..1}; do
+        echo -ne "  $i seconds remaining...\r"
+        sleep 1
     done
-    
     echo ""
-    echo "Waiting for automatic redeployment (120 seconds)..."
-    sleep 120
     
-    # Verification after injection
-    echo ""
-    echo "Verification after injection..."
     ALL_OK=true
     
-    for comp in "${PODS_WITHOUT_ISTIO[@]}"; do
-        if [ "$comp" = "gnb" ] || [ "$comp" = "ue" ]; then
-            LABEL="app=ueransim-$comp"
-        else
-            LABEL="epc-mode=$comp"
-        fi
-        
-        POD=$(oc get pod -n $NAMESPACE_OPEN5GS -l $LABEL -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
-        
-        if [ ! -z "$POD" ]; then
-            CONTAINERS=$(oc get pod $POD -n $NAMESPACE_OPEN5GS -o jsonpath='{.spec.containers[*].name}')
-            
-            if echo "$CONTAINERS" | grep -q "istio-proxy"; then
-                echo "  ✅ $comp ($POD): Istio injected successfully"
-            else
-                echo "  ❌ $comp ($POD): Istio still missing"
+    # Verify 5G Core
+    if [ ${#CORE_NEED_RESTART[@]} -gt 0 ]; then
+        echo "5G Core components:"
+        for comp in "${CORE_NEED_RESTART[@]}"; do
+            if ! check_istio "$comp" "epc-mode=$comp"; then
                 ALL_OK=false
             fi
-        fi
-    done
-    
-    if $ALL_OK; then
-        echo -e "  ${GREEN}✅ All pods now have Istio${NC}"
-    else
-        echo -e "  ${YELLOW}⚠️  Some pods don't have Istio yet (wait 2-3 min)${NC}"
+        done
     fi
-else
-    echo "  ✅ All pods already have Istio"
+    
+    # Verify UERANSIM
+    if [ ${#UERANSIM_NEED_RESTART[@]} -gt 0 ]; then
+        echo ""
+        echo "UERANSIM components:"
+        for comp in "${UERANSIM_NEED_RESTART[@]}"; do
+            if ! check_istio "$comp" "app=ueransim-$comp"; then
+                ALL_OK=false
+            fi
+        done
+    fi
+    
+    echo ""
+    if $ALL_OK; then
+        echo -e "${GREEN}✅ SUCCESS! All restarted components now have Istio${NC}"
+    else
+        echo -e "${YELLOW}⚠️  Some components still don't have Istio${NC}"
+        echo "This may take 2-3 more minutes. Check manually with:"
+        echo "oc get pods -n $NAMESPACE_OPEN5GS -o jsonpath='{range .items[*]}{\"\\\n\"}{.metadata.name}{\"\\\\t\"}{.spec.containers[*].name}{end}' | grep istio"
+    fi
 fi
 
 #==============================================================================
@@ -342,8 +406,8 @@ echo -e "${GREEN}[6/6] Validation...${NC}"
 
 # Wait for discovery
 echo ""
-echo "Waiting for Prometheus discovery (90 seconds)..."
-for i in {90..1}; do
+echo "Waiting for Prometheus discovery (10 seconds)..."
+for i in {10..1}; do
     echo -ne "  $i seconds remaining...\r"
     sleep 1
 done
@@ -419,17 +483,21 @@ echo ""
 echo -e "${GREEN}✅ Infrastructure deployed:${NC}"
 echo ""
 echo "Metrics services: $SVC_COUNT / $TOTAL_SVC"
-echo "  • 5G Core (AMF, SMF, UPF, NRF, AUSF, UDM, UDR, PCF, NSSF, BSF, SCP)"
+echo "  • 5G Core (AMF, SMF, UPF, NRF, AUSF, UDM, UDR, PCF, NSSF)"
 echo "  • UERANSIM (gNodeB, UE)"
 echo ""
 echo "ServiceMonitors: $SM_TOTAL / $TOTAL_SVC"
 echo "  • 5G Core: $SM_CORE"
 echo "  • UERANSIM: $SM_UERANSIM"
 echo ""
+echo "Istio injection: $ISTIO_COUNT / $TOTAL_PODS pods"
+if [ $TOTAL_RESTART -gt 0 ]; then
+    echo "  • Auto-restarted: $TOTAL_RESTART deployments"
+fi
+echo ""
 echo "Network configuration:"
 echo "  • NetworkPolicy: allow-prometheus"
 echo "  • Namespace label: name=monitoring"
-echo "  • Istio injection: enabled"
 echo ""
 
 if [ ! -z "$TARGETS_JSON" ]; then
@@ -446,65 +514,7 @@ fi
 
 echo ""
 echo "=========================================="
-echo "   ACCESS"
-echo "=========================================="
 echo ""
-echo "Prometheus UI:"
-echo "  $PROM_URL"
-echo ""
-echo "Check targets:"
-echo "  $PROM_URL/targets"
-echo ""
-echo "Grafana (if deployed):"
-echo "  https://grafana-grafana.apps-crc.testing"
-echo ""
-echo "Useful commands:"
-echo ""
-echo "1. List all metrics services:"
-echo "   oc get svc -n $NAMESPACE_OPEN5GS -l component=metrics"
-echo ""
-echo "2. List all ServiceMonitors:"
-echo "   oc get servicemonitors -n $NAMESPACE_MONITORING -l 'component in (open5gs,ueransim)'"
-echo ""
-echo "3. Test targets via API:"
-echo "   curl -k '$PROM_URL/api/v1/targets' | jq -r '.data.activeTargets[] | select(.labels.namespace==\"$NAMESPACE_OPEN5GS\") | \"\(.labels.job): \(.health)\"'"
-echo ""
-echo "4. Check Istio in all pods:"
-echo "   oc get pods -n $NAMESPACE_OPEN5GS -o jsonpath='{range .items[*]}{.metadata.name}{\"\\\t\"}{.spec.containers[*].name}{\"\\\n\"}{end}' | grep istio"
+echo "✅ Prometheus is scraping metrics from the Istio sidecars."
 echo ""
 echo "=========================================="
-
-# Save report
-cat > open5gs-metrics-deployment.txt <<EOF
-========================================
-OPEN5GS METRICS DEPLOYMENT
-Date: $(date)
-========================================
-
-Monitored components:
-
-5G Core (${#CORE_COMPONENTS[@]}):
-$(for comp in "${CORE_COMPONENTS[@]}"; do echo "  - open5gs-$comp"; done)
-
-UERANSIM (${#UERANSIM_COMPONENTS[@]}):
-$(for comp in "${UERANSIM_COMPONENTS[@]}"; do echo "  - ueransim-$comp"; done)
-
-Metrics services created: $SVC_COUNT
-ServiceMonitors created: $SM_TOTAL
-Targets UP: ${TARGETS_UP:-0} / ${TARGETS_TOTAL:-0}
-Pods with Istio: $ISTIO_COUNT / $TOTAL_PODS
-
-Configuration:
-- NetworkPolicy: allow-prometheus
-- Namespace label: name=monitoring
-- ScrapeTimeout: 30s
-- Istio injection: automatic
-
-Prometheus URL: $PROM_URL
-
-========================================
-EOF
-
-echo ""
-echo "Report saved: open5gs-metrics-deployment.txt"
-echo ""
